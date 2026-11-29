@@ -1,5 +1,6 @@
 """Reference checks for the olivine-to-wadsleyite rate laws."""
 
+from dataclasses import replace
 from math import exp
 
 import numpy as np
@@ -292,9 +293,16 @@ def test_fixed_solution_respects_preexisting_transformation(
 
 
 @pytest.mark.parametrize("substeps", [1, 4, 16])
-def test_history_matches_fixed_solution_across_intervals(mow_kinetics, substeps):
+@pytest.mark.parametrize("diameter", [0.0, 8e-9, "critical"])
+def test_history_matches_fixed_solution_across_intervals(
+    mow_kinetics, substeps, diameter
+):
     times = np.array([0, 1e5, 2e5, 3e5, 4e5, 1e6, 1e7])
-    options = {"water_content_ppm": 150, "initial_grain_size": 0.01}
+    options = {
+        "water_content_ppm": 150,
+        "initial_grain_size": 0.01,
+        "new_nucleus_diameter": diameter,
+    }
     fixed = solve_fixed_conditions(mow_kinetics, 13.5e9, 973.15, times, **options)
     history = solve_transition_history(
         mow_kinetics,
@@ -366,8 +374,15 @@ def test_history_retains_state_below_equilibrium(mow_kinetics):
     )
 
 
-def test_interpolated_substeps_match_explicit_intermediate_stations(mow_kinetics):
-    options = {"water_content_ppm": 150, "initial_grain_size": 0.01}
+@pytest.mark.parametrize("diameter", [0.0, "critical"])
+def test_interpolated_substeps_match_explicit_intermediate_stations(
+    mow_kinetics, diameter
+):
+    options = {
+        "water_content_ppm": 150,
+        "initial_grain_size": 0.01,
+        "new_nucleus_diameter": diameter,
+    }
     pressure = [13e9, 14e9]
     temperature = [900, 1050]
     times = [1e6, 2e6]
@@ -404,3 +419,79 @@ def test_history_rejects_invalid_substep_count(mow_kinetics, substeps):
             water_content_ppm=150,
             initial_grain_size=0.01,
         )
+
+
+@pytest.mark.parametrize(
+    "diameter, expected", [(8e-9, 8e-9), ("critical", 11.79114e-9)]
+)
+def test_finite_nuclei_transform_material_without_growth(
+    mow_kinetics, diameter, expected
+):
+    temperature = 1740.0
+    pressure = 14.5e9
+    options = {
+        "water_content_ppm": 0.0,
+        "initial_grain_size": 0.01,
+        "new_nucleus_diameter": diameter,
+    }
+    saturation = solve_fixed_conditions(
+        mow_kinetics, pressure, temperature, [0], **options
+    ).site_saturation_time
+    assert np.isfinite(saturation) and saturation > 0
+    times = [0, saturation * 1e-4, saturation / 2, saturation * 2]
+    fixed = solve_fixed_conditions(
+        mow_kinetics, pressure, temperature, times, **options
+    )
+    history = solve_transition_history(
+        mow_kinetics, [pressure] * 4, [temperature] * 4, times, **options
+    )
+    assert fixed.mean_grain_diameter[1] == pytest.approx(expected, rel=1e-6, abs=0)
+    assert fixed.extended_volume[1] > 0
+    assert history.site_saturation_time == pytest.approx(saturation)
+    assert fixed.extended_volume[-1] == pytest.approx(2 * fixed.extended_volume[-2])
+    np.testing.assert_allclose(history.extended_volume, fixed.extended_volume)
+
+
+def test_critical_nuclei_are_inactive_at_and_below_equilibrium(mow_kinetics):
+    options = {
+        "water_content_ppm": 150,
+        "initial_grain_size": 0.01,
+        "new_nucleus_diameter": "critical",
+    }
+    with np.errstate(divide="raise", invalid="raise"):
+        fixed = solve_fixed_conditions(mow_kinetics, 13.5e9, 1740, [0, 1], **options)
+        history = solve_transition_history(
+            mow_kinetics, [13.5e9, 12.5e9], [1740, 1740], [0, 1], **options
+        )
+    np.testing.assert_array_equal(fixed.extended_volume, 0)
+    np.testing.assert_array_equal(history.extended_volume, 0)
+
+
+
+def test_driving_force_law_is_shared_by_rates_and_critical_nuclei(mow_kinetics):
+    class TestDrivingForce:
+        calls = 0
+
+        def driving_force(self, pressure, temperature):
+            self.calls += 1
+            return np.where(temperature >= 1740, 3160.0, -3160.0)
+
+    law = TestDrivingForce()
+    kinetics = replace(mow_kinetics, driving_force_law=law)
+    pressure = 13e9
+    options = {"water_content_ppm": 150, "initial_grain_size": 0.01}
+    rates = kinetics.rates(pressure, [1739, 1740], **options)
+    np.testing.assert_array_equal(rates.driving_force, [-3160, 3160])
+    assert rates.growth[0] == rates.volumetric_nucleation[0] == 0
+    assert rates.growth[1] > 0 and rates.volumetric_nucleation[1] > 0
+    assert law.calls == 1
+
+    options.update(water_content_ppm=0, new_nucleus_diameter="critical")
+    fixed = solve_fixed_conditions(kinetics, pressure, 1740, [0, 1e-4], **options)
+    assert law.calls == 2
+    history = solve_transition_history(
+        kinetics, [pressure, pressure], [1739, 1741], [0, 1e-4], **options
+    )
+    assert law.calls == 3
+    assert fixed.mean_grain_diameter[1] == pytest.approx(11.79114e-9, rel=1e-6, abs=0)
+    np.testing.assert_allclose(history.mean_grain_diameter, fixed.mean_grain_diameter)

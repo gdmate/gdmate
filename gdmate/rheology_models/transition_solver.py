@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Real
+from typing import Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.optimize import brentq
 
-from gdmate.rheology_models.transition_kinetics import TransitionKinetics
+from gdmate.rheology_models.transition_kinetics import (
+    SurfaceNucleation,
+    TransitionKinetics,
+)
 
 
 @dataclass(frozen=True)
@@ -37,13 +42,15 @@ def solve_fixed_conditions(
     *,
     water_content_ppm: float | None = None,
     initial_grain_size: float | None = None,
+    new_nucleus_diameter: float | Literal["critical"] = 0.0,
     initial_transformed_fraction: float = 0.0,
 ) -> TransitionHistory:
     """Solve at constant P (Pa) and T (K) at the given elapsed times (s).
 
-    The model starts with zero new nuclei and assumes zero critical nucleus
-    radius, as in the fixed-condition MOW examples. The parent grain size
-    in m determines the boundary area for surface nucleation. At site
+    Supply a new nucleus diameter in m, or "critical" for the local
+    critical radius with SurfaceNucleation. The default uses point nuclei.
+    The parent grain size in m determines the boundary area for surface
+    nucleation. At site
     saturation, surface nucleation stops and existing grains keep growing.
     Volumetric nucleation has no site saturation in this solver.
 
@@ -76,13 +83,34 @@ def solve_fixed_conditions(
     if initial_fraction == 1:
         growth = nucleation = surface_rate = 0.0
 
+    birth_diameter = float(
+        _nucleus_diameters(
+            kinetics, rates.driving_force, nucleation, new_nucleus_diameter
+        )
+    )
+    birth_radius = birth_diameter / 2
     saturation_time = float("inf")
     extra_volume = 0.0
-    if surface_rate > 0 and growth > 0 and initial_grain_size is not None:
-        saturation_time = float(1 / (np.cbrt(surface_rate) * np.cbrt(growth) ** 2))
+    if surface_rate > 0 and (growth > 0 or birth_radius > 0):
+        assert initial_grain_size is not None
         area_per_volume = (
             kinetics.parameters.grain_boundary_area_factor / initial_grain_size
         )
+        if growth > 0:
+            saturation_time = float(1 / (np.cbrt(surface_rate) * np.cbrt(growth) ** 2))
+        if birth_radius > 0:
+            birth_area_rate = 3 * surface_rate * birth_radius**2
+            birth_limit = 1 / birth_area_rate if birth_area_rate > 0 else np.inf
+            upper_bound = 2 * min(saturation_time, birth_limit)
+            if np.isfinite(upper_bound):
+                saturation_time = _time_to_saturation(
+                    np.zeros(4),
+                    growth,
+                    nucleation,
+                    birth_radius,
+                    upper_bound,
+                    (np.pi / 3) * area_per_volume,
+                )
         extra_volume = area_per_volume * growth * np.maximum(time - saturation_time, 0)
 
     nucleation_time = np.minimum(time, saturation_time)
@@ -90,6 +118,10 @@ def solve_fixed_conditions(
     # Integrate the constant-rate moment equations up to site saturation.
     growth_distance = growth * nucleation_time
     new_volume = (np.pi / 3) * grain_number * growth_distance**3 + extra_volume
+    if birth_radius > 0:
+        new_volume += _birth_volume_increment(
+            grain_number, birth_radius, growth_distance
+        )
     return _make_history(
         time, grain_number, new_volume, saturation_time, initial_fraction
     )
@@ -103,6 +135,7 @@ def solve_transition_history(
     *,
     water_content_ppm: float | None = None,
     initial_grain_size: float | None = None,
+    new_nucleus_diameter: float | Literal["critical"] = 0.0,
     initial_transformed_fraction: float = 0.0,
     substeps_per_interval: int = 1,
 ) -> TransitionHistory:
@@ -118,8 +151,11 @@ def solve_transition_history(
     and the missing stations have NaN diagnostics. Below-equilibrium rates
     are zero, so the existing state is preserved there as well.
 
-    Surface saturation uses the accumulated area moment of the growing
-    grains. The saturation time is in the same time coordinates as the
+    The new nucleus diameter is in m, or "critical" to evaluate it at the
+    substep conditions with SurfaceNucleation, using the critical radius as
+    the birth diameter. Surface saturation uses the
+    accumulated grain area.
+    The saturation time is in the same time coordinates as the
     input, or infinity if saturation is never reached.
     """
     if (
@@ -169,6 +205,17 @@ def solve_transition_history(
     ):
         raise ValueError("Growth and nucleation rates must be finite and nonnegative.")
 
+    substep_nucleus_radii = np.zeros(rate_shape)
+    substep_nucleus_radii[advancing] = (
+        _nucleus_diameters(
+            kinetics,
+            rates.driving_force,
+            substep_volumetric_nucleation_rates[advancing],
+            new_nucleus_diameter,
+        )
+        / 2
+    )
+
     area_per_volume = 0.0
     if kinetics.nucleation_law.process_type == "surface":
         # The rate model validates the grain size for surface nucleation.
@@ -188,10 +235,15 @@ def solve_transition_history(
 
     for index, interval_duration in enumerate(interval_durations):
         duration = interval_duration / substeps_per_interval
-        for substep, (growth_rate, volumetric_nucleation_rate) in enumerate(
+        for substep, (
+            growth_rate,
+            volumetric_nucleation_rate,
+            birth_radius,
+        ) in enumerate(
             zip(
                 substep_growth_rates[index],
                 substep_volumetric_nucleation_rates[index],
+                substep_nucleus_radii[index],
                 strict=True,
             )
         ):
@@ -202,19 +254,24 @@ def solve_transition_history(
                 continue
 
             advanced = _advance_moments(
-                moments, growth_rate, volumetric_nucleation_rate, duration
+                moments, growth_rate, volumetric_nucleation_rate, birth_radius, duration
             )
             if saturation_area > 0 and advanced[2] >= saturation_area:
                 offset = _time_to_saturation(
                     moments,
                     growth_rate,
                     volumetric_nucleation_rate,
+                    birth_radius,
                     duration,
                     saturation_area,
                 )
                 saturation_time = time[index] + substep * duration + offset
                 advanced = _advance_moments(
-                    moments, growth_rate, volumetric_nucleation_rate, offset
+                    moments,
+                    growth_rate,
+                    volumetric_nucleation_rate,
+                    birth_radius,
+                    offset,
                 )
                 advanced[3] += area_per_volume * growth_rate * (duration - offset)
             moments = advanced
@@ -227,22 +284,72 @@ def solve_transition_history(
     )
 
 
+def _nucleus_diameters(
+    kinetics: TransitionKinetics,
+    driving_force: NDArray,
+    nucleation_rate: ArrayLike,
+    option: float | Literal["critical"],
+) -> NDArray:
+    nucleating = np.asarray(nucleation_rate) > 0
+    if isinstance(option, str) and option == "critical":
+        law = kinetics.nucleation_law
+        if not isinstance(law, SurfaceNucleation):
+            raise ValueError("Critical nucleus diameter requires SurfaceNucleation.")
+        diameters = np.zeros(nucleating.shape)
+        np.divide(
+            2 * law.parameters.interfacial_energy * law.parameters.molar_volume,
+            driving_force,
+            out=diameters,
+            where=nucleating,
+        )
+        if np.any(~np.isfinite(diameters[nucleating]) | (diameters[nucleating] <= 0)):
+            raise ValueError("Critical nucleus diameters must be finite and positive.")
+        return diameters
+
+    if (
+        isinstance(option, bool)
+        or not isinstance(option, Real)
+        or not np.isfinite(option)
+        or option < 0
+    ):
+        raise ValueError(
+            'new_nucleus_diameter must be finite and nonnegative or "critical".'
+        )
+    return np.where(nucleating, option, 0.0)
+
+
+def _birth_volume_increment(
+    number: ArrayLike, radius: float, travel: ArrayLike
+) -> NDArray:
+    # The additional mean volume of grains born uniformly over the interval.
+    return (
+        (4 * np.pi / 3)
+        * number
+        * radius
+        * (radius**2 + 1.5 * radius * travel + travel**2)
+    )
+
+
 def _advance_moments(
     state: NDArray,
     growth_rate: float,
     volumetric_nucleation_rate: float,
+    birth_radius: float,
     duration: float,
 ) -> NDArray:
-    """Integrate the four zero-nucleus-radius moments over a constant-rate interval."""
+    """Integrate the four grain moments over a constant-rate interval."""
     number, diameter, area, volume = state
     travel = growth_rate * duration
     new_grain_density = volumetric_nucleation_rate * duration
     return np.array(
         [
             number + new_grain_density,
-            diameter + travel * (2 * number + new_grain_density),
+            diameter
+            + travel * (2 * number + new_grain_density)
+            + 2 * new_grain_density * birth_radius,
             area
-            + np.pi * travel * (diameter + travel * (number + new_grain_density / 3)),
+            + np.pi * travel * (diameter + travel * (number + new_grain_density / 3))
+            + np.pi * new_grain_density * birth_radius * (birth_radius + travel),
             volume
             + 4
             * travel
@@ -251,7 +358,8 @@ def _advance_moments(
                 + np.pi
                 * travel
                 * (diameter / 2 + travel * (number / 3 + new_grain_density / 12))
-            ),
+            )
+            + _birth_volume_increment(new_grain_density, birth_radius, travel),
         ]
     )
 
@@ -260,13 +368,18 @@ def _time_to_saturation(
     state: NDArray,
     growth_rate: float,
     volumetric_nucleation_rate: float,
+    birth_radius: float,
     duration: float,
     target: float,
 ) -> float:
     fraction = brentq(
         lambda fraction: (
             _advance_moments(
-                state, growth_rate, volumetric_nucleation_rate, duration * fraction
+                state,
+                growth_rate,
+                volumetric_nucleation_rate,
+                birth_radius,
+                duration * fraction,
             )[2]
             - target
         ),

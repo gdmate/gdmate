@@ -73,6 +73,26 @@ class TransitionBoundary:
         )
 
 
+class DrivingForceLaw(Protocol):
+    """Return the signed molar Gibbs driving force in J/mol for P in Pa and T in K."""
+
+    def driving_force(self, pressure: NDArray, temperature: NDArray) -> NDArray: ...
+
+
+@dataclass(frozen=True)
+class ClapeyronDrivingForce:
+    """Approximate the driving force from the overpressure and molar volume change."""
+
+    boundary: TransitionBoundary
+    molar_volume_change: float
+
+    def driving_force(self, pressure: NDArray, temperature: NDArray) -> NDArray:
+        """Return positive force where the product phase is favored."""
+        return self.molar_volume_change * (
+            pressure - self.boundary.pressure_at(temperature)
+        )
+
+
 class TransformationGrowthLaw(Protocol):
     """A crystal growth mechanism that returns an interface speed in m/s."""
 
@@ -161,11 +181,15 @@ class SurfaceNucleation:
 
 @dataclass(frozen=True)
 class TransitionRates:
-    """Growth in m/s and nucleation in 1/(m² s) and 1/(m³ s), respectively."""
+    """Growth in m/s, surface and volumetric nucleation, and signed force in J/mol.
+
+    Surface nucleation is in 1/(m² s) and volumetric nucleation is in 1/(m³ s).
+    """
 
     growth: NDArray
     surface_nucleation: NDArray
     volumetric_nucleation: NDArray
+    driving_force: NDArray
 
 
 @dataclass(frozen=True)
@@ -176,6 +200,7 @@ class TransitionKinetics:
     growth_law: TransformationGrowthLaw
     nucleation_law: NucleationLaw
     parameters: TransitionKineticsParameters
+    driving_force_law: DrivingForceLaw | None = None
 
     def rates(
         self,
@@ -187,7 +212,8 @@ class TransitionKinetics:
     ) -> TransitionRates:
         """Return forward rates for broadcastable P (Pa), T (K), and water content.
 
-        All rates are zero at or below the equilibrium pressure. Supply water
+        The default driving-force law uses the boundary and molar volume change.
+        All rates are zero where the driving force is nonpositive. Supply water
         content in weight ppm if the growth law requires it. Surface nucleation
         requires initial grain size in m for conversion to a volumetric rate.
         """
@@ -231,23 +257,42 @@ class TransitionKinetics:
         elif nucleation_type != "volumetric":
             raise ValueError("Nucleation process type must be surface or volumetric.")
 
-        overpressure = pressure - self.boundary.pressure_at(temperature)
-        active = overpressure > 0
+        law = self.driving_force_law
+        if law is None:
+            law = ClapeyronDrivingForce(
+                self.boundary, self.parameters.molar_volume_change
+            )
+        driving_force = np.asarray(
+            law.driving_force(pressure, temperature), dtype=float
+        )
+        if (
+            driving_force.shape != pressure.shape
+            or not np.isfinite(driving_force).all()
+        ):
+            raise ValueError(
+                "Driving force must be finite and match the conditions' shape."
+            )
+
+        active = driving_force > 0
         active_pressure = pressure[active]
         active_temperature = temperature[active]
-        driving_force = self.parameters.molar_volume_change * overpressure[active]
+        active_force = driving_force[active]
 
         growth = np.zeros(pressure.shape)
         growth[active] = self.growth_law.rate(
             active_pressure,
             active_temperature,
-            driving_force,
+            active_force,
             None if water is None else water[active],
         )
         nucleation = np.zeros(pressure.shape)
         nucleation[active] = self.nucleation_law.rate(
-            active_pressure, active_temperature, driving_force
+            active_pressure, active_temperature, active_force
         )
         if area_per_volume is not None:
-            return TransitionRates(growth, nucleation, nucleation * area_per_volume)
-        return TransitionRates(growth, np.zeros_like(nucleation), nucleation)
+            return TransitionRates(
+                growth, nucleation, nucleation * area_per_volume, driving_force
+            )
+        return TransitionRates(
+            growth, np.zeros_like(nucleation), nucleation, driving_force
+        )
