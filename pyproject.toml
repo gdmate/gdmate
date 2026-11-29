@@ -45,6 +45,7 @@ dev = [
 ]
 notebooks = [
   "cartopy",
+  "cmcrameri",
   "xarray",
 ]
 docs = [
