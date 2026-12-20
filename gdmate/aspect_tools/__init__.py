@@ -1,5 +1,10 @@
 """Tools for working with ASPECT models and data."""
 
+from gdmate.aspect_tools.fields import (
+    PointFieldSampler2D,
+    read_point_fields,
+    sample_point_fields_2d,
+)
 from gdmate.aspect_tools.io import (
     parse_parameters_to_dict,
     save_parameters_from_dict,
@@ -13,6 +18,7 @@ from gdmate.aspect_tools.log import (
     AspectTimingSection,
     UnsupportedAspectVersionError,
 )
+from gdmate.aspect_tools.run import AspectCaseResult, run_aspect_case
 from gdmate.aspect_tools.statistics import AspectStatistics
 
 __all__ = [
@@ -26,4 +32,9 @@ __all__ = [
     "AspectTimingSection",
     "UnsupportedAspectVersionError",
     "AspectStatistics",
+    "AspectCaseResult",
+    "run_aspect_case",
+    "PointFieldSampler2D",
+    "read_point_fields",
+    "sample_point_fields_2d",
 ]
